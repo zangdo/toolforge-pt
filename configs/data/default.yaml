@@ -1,0 +1,26 @@
+# Data curation, hygiene audit & decontamination config
+seed: 42
+output_dir: data/processed
+
+sources:
+  - name: xlam_function_calling
+    hf_id: Salesforce/xlam-function-calling-60k
+    license: cc-by-4.0
+    max_samples: 6000
+  - name: glaive_fc_v2_abstention
+    hf_id: glaiveai/glaive-function-calling-v2
+    license: apache-2.0
+    max_samples: 2000
+
+splits:
+  train_ratio: 0.80
+  val_ratio: 0.10
+  test_ratio: 0.10
+
+hygiene:
+  remove_exact_duplicates: true
+  near_dedup_jaccard_threshold: 0.85
+  minhash_num_perm: 128
+  decontamination_ngram_size: 8
+  validate_json_schemas: true
+  require_known_license: true

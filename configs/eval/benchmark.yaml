@@ -1,0 +1,17 @@
+# Reproducible benchmark & vLLM GPU profiling config
+benchmark_name: toolforge-eval-v1
+test_split: data/processed/test.jsonl
+output_dir: outputs/eval
+
+models:
+  - id: qwen2.5-3b-base
+    path: Qwen/Qwen2.5-3B-Instruct
+    quantizations: ["bfloat16", "fp8", "awq"]
+
+profiling:
+  backend: vllm
+  concurrency_levels: [1, 4, 16]
+  warmup_requests: 10
+  measure_ttft: true
+  measure_tpot: true
+  measure_peak_vram: true
