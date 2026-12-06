@@ -140,57 +140,129 @@ def parse_xlam_record(
     )
 
 
-def parse_glaive_abstention_record(
+def _extract_json_objects(text: str) -> list[dict[str, Any]]:
+    """Extract all top-level JSON objects embedded in free text using JSONDecoder."""
+    decoder = json.JSONDecoder()
+    objs: list[dict[str, Any]] = []
+    idx = 0
+    n = len(text)
+    while idx < n:
+        brace = text.find("{", idx)
+        if brace == -1:
+            break
+        try:
+            obj, end = decoder.raw_decode(text, brace)
+            if isinstance(obj, dict):
+                objs.append(obj)
+            idx = end
+        except json.JSONDecodeError:
+            idx = brace + 1
+    return objs
+
+
+def parse_glaive_record(
     record: dict[str, Any],
     idx: int,
     license_name: str = "apache-2.0",
 ) -> ToolCallingSample | None:
-    """Extract clean no-tool / abstention examples from glaive-function-calling-v2."""
+    """Parse both tool-calling and abstention examples from glaive-function-calling-v2."""
     system_text = str(record.get("system", ""))
     chat_text = str(record.get("chat", ""))
-    if not chat_text or "<functioncall>" in chat_text:
+    if not chat_text:
         return None
 
-    user_match = re.search(r"USER:\s*(.*?)(?:\nASSISTANT:|$)", chat_text, re.DOTALL)
+    user_match = re.search(r"USER:\s*(.*?)(?:\n\s*ASSISTANT:|$)", chat_text, re.DOTALL)
     if not user_match:
         return None
     user_query = user_match.group(1).strip()
     if not user_query:
         return None
 
-    # Attempt to parse declared tool JSON from system prompt
+    # Parse all declared tool JSON schemas from system prompt
     tools: list[ToolDefinition] = []
-    for match in _GLAIVE_FUNC_BLOCK_RE.finditer(system_text):
-        try:
-            obj = json.loads(match.group(0))
-        except json.JSONDecodeError:
-            continue
-        if isinstance(obj, dict) and obj.get("name"):
+    seen_names: set[str] = set()
+    for obj in _extract_json_objects(system_text):
+        t_name = obj.get("name")
+        if isinstance(t_name, str) and t_name.strip() and t_name.strip() not in seen_names:
+            seen_names.add(t_name.strip())
             tools.append(
                 ToolDefinition(
-                    name=str(obj["name"]).strip(),
+                    name=t_name.strip(),
                     description=str(obj.get("description", "")).strip(),
                     parameters=normalize_parameter_schema(obj.get("parameters")),
                 )
             )
-            break
 
     if not tools:
         return None
 
+    # Extract first assistant turn
+    asst_match = re.search(
+        r"ASSISTANT:\s*(.*?)(?:\n\s*(?:USER|FUNCTION RESPONSE):|<\|endoftext\|>|$)",
+        chat_text,
+        re.DOTALL,
+    )
+    asst_text = asst_match.group(1).strip() if asst_match else ""
+
+    if "<functioncall>" not in asst_text:
+        return ToolCallingSample(
+            sample_id=f"glaive_abstain_{idx:06d}",
+            messages=[Message(role="user", content=user_query)],
+            tools=tools,
+            expected_calls=[],
+            should_abstain=True,
+            abstention_reason="no_matching_tool",
+            provenance=DataProvenance(
+                source="glaive_fc_v2",
+                license=license_name,
+                source_id=str(idx),
+            ),
+        )
+
+    fc_part = asst_text.split("<functioncall>", 1)[1].strip()
+    # Glaive sometimes wraps arguments in single quotes: '{"city": "Hanoi"}'
+    fc_part_fixed = re.sub(r'"arguments":\s*\'(.*?)\'\s*\}', r'"arguments": \1}', fc_part)
+    fc_objs = _extract_json_objects(fc_part_fixed) or _extract_json_objects(fc_part)
+    if not fc_objs:
+        return None
+
+    fc = fc_objs[0]
+    call_name = fc.get("name")
+    call_args = fc.get("arguments", {})
+    if not isinstance(call_name, str) or not call_name.strip():
+        return None
+    if isinstance(call_args, str):
+        try:
+            call_args = json.loads(call_args)
+        except json.JSONDecodeError:
+            return None
+    if not isinstance(call_args, dict):
+        return None
+
     return ToolCallingSample(
-        sample_id=f"glaive_abstain_{idx:06d}",
+        sample_id=f"glaive_call_{idx:06d}",
         messages=[Message(role="user", content=user_query)],
         tools=tools,
-        expected_calls=[],
-        should_abstain=True,
-        abstention_reason="no_matching_tool",
+        expected_calls=[ToolCall(name=call_name.strip(), arguments=call_args)],
+        should_abstain=False,
         provenance=DataProvenance(
-            source="glaive_fc_v2_abstention",
+            source="glaive_fc_v2",
             license=license_name,
             source_id=str(idx),
         ),
     )
+
+
+def parse_glaive_abstention_record(
+    record: dict[str, Any],
+    idx: int,
+    license_name: str = "apache-2.0",
+) -> ToolCallingSample | None:
+    """Backward-compatible wrapper returning only abstention rows from Glaive."""
+    parsed = parse_glaive_record(record, idx, license_name=license_name)
+    if parsed is not None and parsed.should_abstain:
+        return parsed
+    return None
 
 
 def synthesize_abstention_samples(
@@ -261,7 +333,7 @@ def load_hf_datasets_from_config(config_path: Path) -> list[ToolCallingSample]:
             if "xlam" in name or "xlam" in hf_id.lower():
                 parsed = parse_xlam_record(row, idx, license_name=lic)
             elif "glaive" in name or "glaive" in hf_id.lower():
-                parsed = parse_glaive_abstention_record(row, idx, license_name=lic)
+                parsed = parse_glaive_record(row, idx, license_name=lic)
 
             if parsed is not None:
                 all_samples.append(parsed)

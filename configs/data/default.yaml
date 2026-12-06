@@ -1,16 +1,13 @@
 # Data curation, hygiene audit & decontamination config
+# Uses ungated Apache-2.0 glaive-function-calling-v2 by default (no HF gated approval required).
 seed: 42
 output_dir: data/processed
 
 sources:
-  - name: xlam_function_calling
-    hf_id: Salesforce/xlam-function-calling-60k
-    license: cc-by-4.0
-    max_samples: 6000
-  - name: glaive_fc_v2_abstention
+  - name: glaive_fc_v2
     hf_id: glaiveai/glaive-function-calling-v2
     license: apache-2.0
-    max_samples: 2000
+    max_samples: 4000
 
 splits:
   train_ratio: 0.80
