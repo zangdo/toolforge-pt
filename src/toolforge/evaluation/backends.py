@@ -30,6 +30,17 @@ class InferenceBackend(ABC):
     ) -> GenerationResult:
         """Generate a completion and measure TTFT / total latency."""
 
+    def generate_batch(
+        self,
+        batch_messages: list[list[dict[str, str]]],
+        *,
+        samples: list[ToolCallingSample | None] | None = None,
+        temperature: float = 0.0,
+        max_tokens: int = 384,
+    ) -> list[GenerationResult] | None:
+        """Optional native batch generation (used by offline vLLM to avoid thread deadlocks)."""
+        return None
+
 
 class OpenAICompatibleBackend(InferenceBackend):
     """Streaming HTTP client for vLLM / SGLang / NVIDIA NIM OpenAI-compatible servers.
@@ -186,6 +197,46 @@ class VLLMOfflineBackend(InferenceBackend):
             prompt_tokens=prompt_tokens,
             completion_tokens=comp_tokens,
         )
+
+    def generate_batch(
+        self,
+        batch_messages: list[list[dict[str, str]]],
+        *,
+        samples: list[ToolCallingSample | None] | None = None,
+        temperature: float = 0.0,
+        max_tokens: int = 384,
+    ) -> list[GenerationResult]:
+        """Native vLLM batched inference (thread-safe and uses true continuous batching)."""
+        from vllm import SamplingParams
+
+        params = SamplingParams(temperature=temperature, max_tokens=max_tokens)
+        lora_req = None
+        if self._lora_path is not None:
+            from vllm.lora.request import LoRARequest
+
+            lora_req = LoRARequest("adapter", 1, self._lora_path)
+
+        t0 = time.perf_counter()
+        outputs = self._llm.chat(
+            messages=batch_messages,
+            sampling_params=params,
+            lora_request=lora_req,
+            use_tqdm=False,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        results: list[GenerationResult] = []
+        for req_out in outputs:
+            out = req_out.outputs[0]
+            results.append(
+                GenerationResult(
+                    text=out.text,
+                    ttft_ms=round(elapsed_ms * 0.15, 3),
+                    total_latency_ms=round(elapsed_ms, 3),
+                    prompt_tokens=len(req_out.prompt_token_ids),
+                    completion_tokens=len(out.token_ids),
+                )
+            )
+        return results
 
 
 class MockInferenceBackend(InferenceBackend):

@@ -18,6 +18,7 @@ def profile_concurrency(
     *,
     concurrency_levels: list[int] | None = None,
     warmup_requests: int = 2,
+    max_requests: int = 32,
     quantization: str = "bfloat16",
     max_tokens: int = 256,
 ) -> list[LatencyProfile]:
@@ -26,7 +27,8 @@ def profile_concurrency(
     if not samples:
         return []
 
-    prompts = [(format_prompt_messages(s), s) for s in samples]
+    subset = samples[:max_requests]
+    prompts = [(format_prompt_messages(s), s) for s in subset]
 
     # Warmup pass (excluded from latency stats)
     for msgs, sample in prompts[: min(warmup_requests, len(prompts))]:
@@ -35,13 +37,34 @@ def profile_concurrency(
     profiles: list[LatencyProfile] = []
     for conc in levels:
         t0 = time.perf_counter()
+        results: list[GenerationResult] = []
 
-        def _invoke(item: tuple[list[dict[str, str]], ToolCallingSample]) -> GenerationResult:
-            msgs, sample = item
-            return backend.generate(msgs, sample=sample, temperature=0.0, max_tokens=max_tokens)
+        # Use native batched inference for offline vLLM (avoids V1 engine thread deadlocks)
+        probe_batch = backend.generate_batch(
+            [prompts[0][0]], samples=[prompts[0][1]], temperature=0.0, max_tokens=max_tokens
+        )
+        if probe_batch is not None:
+            t0 = time.perf_counter()
+            for i in range(0, len(prompts), conc):
+                chunk = prompts[i : i + conc]
+                batch_res = backend.generate_batch(
+                    [m for m, _ in chunk],
+                    samples=[s for _, s in chunk],
+                    temperature=0.0,
+                    max_tokens=max_tokens,
+                )
+                if batch_res:
+                    results.extend(batch_res)
+        else:
 
-        with ThreadPoolExecutor(max_workers=conc) as pool:
-            results = list(pool.map(_invoke, prompts))
+            def _invoke(
+                item: tuple[list[dict[str, str]], ToolCallingSample],
+            ) -> GenerationResult:
+                msgs, sample = item
+                return backend.generate(msgs, sample=sample, temperature=0.0, max_tokens=max_tokens)
+
+            with ThreadPoolExecutor(max_workers=conc) as pool:
+                results = list(pool.map(_invoke, prompts))
 
         wall_s = time.perf_counter() - t0
         profiles.append(
