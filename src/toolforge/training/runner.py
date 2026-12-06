@@ -374,26 +374,63 @@ def run_training(
             args=DPOConfig(**dpo_kwargs),
         )
     elif cfg.method == "simpo":
-        from trl import CPOConfig, CPOTrainer
+        cpo_cls = None
+        try:
+            from trl import CPOConfig, CPOTrainer
 
-        cpo_kwargs = _filter_init_kwargs(
-            CPOConfig,
-            {
-                "beta": cfg.dpo.beta,
-                "loss_type": "simpo",
-                "simpo_gamma": cfg.dpo.simpo_gamma,
-                "max_length": cfg.model.max_seq_length,
-                **common_kwargs,
-            },
-        )
-        trainer = CPOTrainer(
-            model=model,
-            processing_class=tokenizer,
-            train_dataset=train_ds,
-            args=CPOConfig(**cpo_kwargs),
-        )
+            cpo_cls = (CPOConfig, CPOTrainer)
+        except ImportError:
+            try:
+                from trl.experimental.cpo import CPOConfig, CPOTrainer
+
+                cpo_cls = (CPOConfig, CPOTrainer)
+            except ImportError:
+                cpo_cls = None
+
+        if cpo_cls is not None:
+            cpo_cfg_cls, cpo_trainer_cls = cpo_cls
+            cpo_kwargs = _filter_init_kwargs(
+                cpo_cfg_cls,
+                {
+                    "beta": cfg.dpo.beta,
+                    "loss_type": "simpo",
+                    "simpo_gamma": cfg.dpo.simpo_gamma,
+                    "max_length": cfg.model.max_seq_length,
+                    **common_kwargs,
+                },
+            )
+            trainer = cpo_trainer_cls(
+                model=model,
+                processing_class=tokenizer,
+                train_dataset=train_ds,
+                args=cpo_cfg_cls(**cpo_kwargs),
+            )
+        else:
+            # Fallback to reference-free DPO in newer TRL versions without CPOTrainer
+            from trl import DPOConfig, DPOTrainer
+
+            dpo_rf_kwargs = _filter_init_kwargs(
+                DPOConfig,
+                {
+                    "beta": cfg.dpo.beta,
+                    "reference_free": True,
+                    "loss_type": "sigmoid",
+                    "max_length": cfg.model.max_seq_length,
+                    **common_kwargs,
+                },
+            )
+            trainer = DPOTrainer(
+                model=model,
+                ref_model=None,
+                processing_class=tokenizer,
+                train_dataset=train_ds,
+                args=DPOConfig(**dpo_rf_kwargs),
+            )
     elif cfg.method == "orpo":
-        from trl import ORPOConfig, ORPOTrainer
+        try:
+            from trl import ORPOConfig, ORPOTrainer
+        except ImportError:
+            from trl.experimental.orpo import ORPOConfig, ORPOTrainer
 
         orpo_kwargs = _filter_init_kwargs(
             ORPOConfig,
