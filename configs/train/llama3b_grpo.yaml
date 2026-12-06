@@ -1,0 +1,37 @@
+# Llama-3.2-3B SFT -> GRPO (RLVR with deterministic verifier rewards)
+method: grpo
+run_name: llama3.2-3b-grpo-v1
+seed: 42
+
+model:
+  base_adapter_or_model: outputs/llama3.2-3b-sft-v1
+  max_seq_length: 2048
+  load_in_4bit: true
+  dtype: bfloat16
+
+grpo:
+  num_generations: 4
+  max_prompt_length: 1536
+  max_completion_length: 384
+  beta: 0.04
+  temperature: 0.8
+
+rewards:
+  format_weight: 0.20
+  schema_weight: 0.25
+  ast_match_weight: 0.40
+  abstention_weight: 0.15
+  length_penalty_threshold: 320
+
+training:
+  max_steps: 600
+  per_device_train_batch_size: 2
+  gradient_accumulation_steps: 4
+  learning_rate: 1.0e-5
+  logging_steps: 5
+  save_steps: 100
+  bf16: true
+
+wandb:
+  project: toolforge-pt
+  tags: ["llama3.2-3b", "grpo", "rlvr"]

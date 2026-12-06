@@ -1,0 +1,29 @@
+# Llama-3.2-3B SFT + DPO config (auto-tuned for T4/L4/A100-40/A100-80)
+method: dpo
+run_name: llama3.2-3b-dpo-v1
+seed: 42
+
+model:
+  base_adapter_or_model: outputs/llama3.2-3b-sft-v1
+  max_seq_length: 2048
+  load_in_4bit: true
+  dtype: bfloat16
+
+dpo:
+  beta: 0.1
+  loss_type: sigmoid
+
+training:
+  num_train_epochs: 1
+  per_device_train_batch_size: 2
+  gradient_accumulation_steps: 8
+  learning_rate: 5.0e-5
+  warmup_ratio: 0.1
+  lr_scheduler_type: cosine
+  logging_steps: 10
+  save_steps: 100
+  bf16: true
+
+wandb:
+  project: toolforge-pt
+  tags: ["llama3.2-3b", "dpo"]

@@ -1,0 +1,30 @@
+# Llama-3.2-3B SFT + SimPO (reference-free) config
+method: simpo
+run_name: llama3.2-3b-simpo-v1
+seed: 42
+
+model:
+  base_adapter_or_model: outputs/llama3.2-3b-sft-v1
+  max_seq_length: 2048
+  load_in_4bit: true
+  dtype: bfloat16
+
+dpo:
+  beta: 2.0
+  loss_type: simpo
+  simpo_gamma: 0.5
+
+training:
+  num_train_epochs: 1
+  per_device_train_batch_size: 2
+  gradient_accumulation_steps: 8
+  learning_rate: 5.0e-5
+  warmup_ratio: 0.1
+  lr_scheduler_type: cosine
+  logging_steps: 10
+  save_steps: 100
+  bf16: true
+
+wandb:
+  project: toolforge-pt
+  tags: ["llama3.2-3b", "simpo", "reference-free"]
