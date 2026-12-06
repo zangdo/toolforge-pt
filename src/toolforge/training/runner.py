@@ -17,6 +17,69 @@ from toolforge.training.preferences import read_preference_pairs
 from toolforge.verifier.rewards import compute_grpo_reward
 
 
+def detect_gpu_tier(total_vram_gb: float) -> str:
+    """Classify NVIDIA GPU into a tuning tier: T4-16GB, L4-24GB, A100-40GB, or A100-80GB."""
+    if total_vram_gb >= 70.0:
+        return "A100-80GB"
+    if total_vram_gb >= 35.0:
+        return "A100-40GB"
+    if total_vram_gb >= 20.0:
+        return "L4-24GB"
+    return "T4-16GB"
+
+
+def apply_gpu_profile(cfg: PostTrainConfig, total_vram_gb: float) -> tuple[PostTrainConfig, str]:
+    """Auto-tune precision, batch size, and GRPO group size for T4 / L4 / A100-40 / A100-80."""
+    tier = detect_gpu_tier(total_vram_gb)
+    model_upd: dict[str, Any] = {}
+    train_upd: dict[str, Any] = {}
+    grpo_upd: dict[str, Any] = {}
+
+    if tier == "A100-80GB":
+        # Full BF16 LoRA (no 4-bit dequant bottleneck) + high throughput batching
+        model_upd = {"load_in_4bit": False, "dtype": "bfloat16"}
+        train_upd["bf16"] = True
+        if cfg.method == "sft":
+            train_upd.update({"per_device_train_batch_size": 16, "gradient_accumulation_steps": 1})
+        elif cfg.method in {"dpo", "simpo", "orpo"}:
+            train_upd.update({"per_device_train_batch_size": 8, "gradient_accumulation_steps": 2})
+        elif cfg.method == "grpo":
+            train_upd.update({"per_device_train_batch_size": 8, "gradient_accumulation_steps": 1})
+            grpo_upd["num_generations"] = 8
+    elif tier == "A100-40GB":
+        model_upd = {"load_in_4bit": False, "dtype": "bfloat16"}
+        train_upd["bf16"] = True
+        if cfg.method == "sft":
+            train_upd.update({"per_device_train_batch_size": 8, "gradient_accumulation_steps": 2})
+        elif cfg.method in {"dpo", "simpo", "orpo"}:
+            train_upd.update({"per_device_train_batch_size": 4, "gradient_accumulation_steps": 4})
+        elif cfg.method == "grpo":
+            train_upd.update({"per_device_train_batch_size": 4, "gradient_accumulation_steps": 2})
+            grpo_upd["num_generations"] = 6
+    elif tier == "L4-24GB":
+        model_upd = {"load_in_4bit": True, "dtype": "bfloat16"}
+        train_upd["bf16"] = True
+    else:  # T4-16GB (Turing: no native BF16 -> use FP16 + 4-bit QLoRA + smaller micro-batch)
+        model_upd = {"load_in_4bit": True, "dtype": "float16"}
+        train_upd["bf16"] = False
+        if cfg.method == "sft":
+            train_upd.update({"per_device_train_batch_size": 2, "gradient_accumulation_steps": 8})
+        elif cfg.method in {"dpo", "simpo", "orpo"}:
+            train_upd.update({"per_device_train_batch_size": 1, "gradient_accumulation_steps": 16})
+        elif cfg.method == "grpo":
+            train_upd.update({"per_device_train_batch_size": 1, "gradient_accumulation_steps": 8})
+            grpo_upd["num_generations"] = 4
+
+    tuned = cfg.model_copy(
+        update={
+            "model": cfg.model.model_copy(update=model_upd),
+            "training": cfg.training.model_copy(update=train_upd),
+            "grpo": cfg.grpo.model_copy(update=grpo_upd),
+        }
+    )
+    return tuned, tier
+
+
 def find_latest_checkpoint(output_dir: Path) -> Path | None:
     """Locate the highest-step checkpoint-* directory for Colab disconnect resume."""
     if not output_dir.exists():
@@ -178,6 +241,7 @@ def run_training(
     *,
     dry_run: bool = False,
     resume: bool = True,
+    auto_gpu: bool = True,
 ) -> TrainSummary:
     """Execute or dry-run a post-training job and persist train_summary.json."""
     out_dir = cfg.resolved_output_dir()
@@ -212,9 +276,25 @@ def run_training(
         )
         return summary
 
-    # Real GPU training path (Colab L4 / A100)
+    # Real GPU training path (T4 16GB / L4 24GB / A100 40GB / A100 80GB)
     import torch
     from datasets import Dataset
+
+    gpu_tier = "CPU"
+    if torch.cuda.is_available():
+        total_vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+        if auto_gpu:
+            cfg, gpu_tier = apply_gpu_profile(cfg, total_vram_gb)
+            print(
+                f"[toolforge] Auto-tuned for {gpu_tier} ({total_vram_gb:.1f} GB VRAM): "
+                f"4bit={cfg.model.load_in_4bit}, dtype={cfg.model.dtype}, "
+                f"bs={cfg.training.per_device_train_batch_size}, "
+                f"grad_accum={cfg.training.gradient_accumulation_steps}"
+            )
+        if total_vram_gb >= 20.0:
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+        torch.cuda.reset_peak_memory_stats()
 
     report_to = "none"
     wandb_mod = None
@@ -222,17 +302,15 @@ def run_training(
         import wandb
 
         wandb_mod = wandb
+        tags = list(dict.fromkeys([*cfg.wandb.tags, gpu_tier.lower()]))
         wandb.init(
             project=cfg.wandb.project,
             entity=cfg.wandb.entity,
             name=cfg.run_name,
-            tags=cfg.wandb.tags,
-            config=cfg.model_dump(mode="json"),
+            tags=tags,
+            config={**cfg.model_dump(mode="json"), "gpu_tier": gpu_tier},
         )
         report_to = "wandb"
-
-    if torch.cuda.is_available():
-        torch.cuda.reset_peak_memory_stats()
 
     t0 = time.perf_counter()
     model, tokenizer = _load_model_and_tokenizer(cfg)
@@ -240,6 +318,8 @@ def run_training(
     val_ds = Dataset.from_list(val_records) if val_records else None
 
     hp = cfg.training
+    use_bf16 = hp.bf16 and torch.cuda.is_available() and cfg.model.dtype == "bfloat16"
+    use_fp16 = torch.cuda.is_available() and not use_bf16
     common_kwargs: dict[str, Any] = {
         "output_dir": str(out_dir),
         "run_name": cfg.run_name,
@@ -251,7 +331,9 @@ def run_training(
         "lr_scheduler_type": hp.lr_scheduler_type,
         "logging_steps": hp.logging_steps,
         "save_steps": hp.save_steps,
-        "bf16": hp.bf16 and torch.cuda.is_available(),
+        "bf16": use_bf16,
+        "fp16": use_fp16,
+        "dataloader_num_workers": 4 if gpu_tier.startswith("A100") else 2,
         "report_to": report_to,
     }
     if hp.max_steps > 0:

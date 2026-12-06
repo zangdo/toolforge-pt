@@ -25,7 +25,7 @@ from toolforge.training import (
     to_grpo_record,
     write_preference_pairs,
 )
-from toolforge.training.runner import find_latest_checkpoint
+from toolforge.training.runner import apply_gpu_profile, detect_gpu_tier, find_latest_checkpoint
 from toolforge.verifier import verify_response
 
 runner = CliRunner()
@@ -185,3 +185,23 @@ def test_cli_build_prefs_and_train_dry_run(tmp_path: Path) -> None:
     )
     assert res_prefs.exit_code == 0
     assert prefs_out.exists()
+
+
+def test_auto_gpu_profile_tiers_t4_l4_a100_40_and_80() -> None:
+    assert detect_gpu_tier(15.0) == "T4-16GB"
+    assert detect_gpu_tier(22.5) == "L4-24GB"
+    assert detect_gpu_tier(39.5) == "A100-40GB"
+    assert detect_gpu_tier(79.2) == "A100-80GB"
+
+    grpo_cfg = PostTrainConfig.from_yaml(Path("configs/train/qwen3b_grpo.yaml"))
+    tuned_80, tier_80 = apply_gpu_profile(grpo_cfg, 79.2)
+    assert tier_80 == "A100-80GB"
+    assert tuned_80.model.load_in_4bit is False
+    assert tuned_80.training.per_device_train_batch_size == 8
+    assert tuned_80.grpo.num_generations == 8
+
+    tuned_t4, tier_t4 = apply_gpu_profile(grpo_cfg, 15.0)
+    assert tier_t4 == "T4-16GB"
+    assert tuned_t4.model.load_in_4bit is True
+    assert tuned_t4.model.dtype == "float16"
+    assert tuned_t4.training.bf16 is False
