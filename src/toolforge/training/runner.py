@@ -78,10 +78,11 @@ def build_grpo_trl_reward_func(cfg: PostTrainConfig):
 
 
 def _load_model_and_tokenizer(cfg: PostTrainConfig) -> tuple[Any, Any]:
-    """Load model with Unsloth (preferred on Colab L4) or fallback to transformers+PEFT."""
+    """Load base model or continue from a saved LoRA adapter (Unsloth or transformers+PEFT)."""
     import torch
 
     model_id = cfg.model.resolved_model_id()
+    is_adapter_dir = (Path(model_id) / "adapter_config.json").exists()
     torch_dtype = torch.bfloat16 if cfg.model.dtype == "bfloat16" else torch.float16
 
     try:
@@ -93,18 +94,19 @@ def _load_model_and_tokenizer(cfg: PostTrainConfig) -> tuple[Any, Any]:
             dtype=torch_dtype,
             load_in_4bit=cfg.model.load_in_4bit,
         )
-        model = FastLanguageModel.get_peft_model(
-            model,
-            r=cfg.lora.r,
-            lora_alpha=cfg.lora.lora_alpha,
-            lora_dropout=cfg.lora.lora_dropout,
-            target_modules=cfg.lora.target_modules,
-            use_gradient_checkpointing="unsloth",
-            random_state=cfg.seed,
-        )
+        if not is_adapter_dir:
+            model = FastLanguageModel.get_peft_model(
+                model,
+                r=cfg.lora.r,
+                lora_alpha=cfg.lora.lora_alpha,
+                lora_dropout=cfg.lora.lora_dropout,
+                target_modules=cfg.lora.target_modules,
+                use_gradient_checkpointing="unsloth",
+                random_state=cfg.seed,
+            )
         return model, tokenizer
     except ImportError:
-        from peft import LoraConfig, get_peft_model
+        from peft import LoraConfig, PeftConfig, PeftModel, get_peft_model
         from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 
         bnb_cfg = (
@@ -117,23 +119,31 @@ def _load_model_and_tokenizer(cfg: PostTrainConfig) -> tuple[Any, Any]:
             if cfg.model.load_in_4bit
             else None
         )
-        tokenizer = AutoTokenizer.from_pretrained(model_id)
+        base_id = (
+            PeftConfig.from_pretrained(model_id).base_model_name_or_path
+            if is_adapter_dir
+            else model_id
+        )
+        tokenizer = AutoTokenizer.from_pretrained(model_id if is_adapter_dir else base_id)
         if tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token
-        model = AutoModelForCausalLM.from_pretrained(
-            model_id,
+        base_model = AutoModelForCausalLM.from_pretrained(
+            base_id,
             quantization_config=bnb_cfg,
             torch_dtype=torch_dtype,
             device_map="auto",
         )
-        peft_cfg = LoraConfig(
-            r=cfg.lora.r,
-            lora_alpha=cfg.lora.lora_alpha,
-            lora_dropout=cfg.lora.lora_dropout,
-            target_modules=cfg.lora.target_modules,
-            task_type="CAUSAL_LM",
-        )
-        model = get_peft_model(model, peft_cfg)
+        if is_adapter_dir:
+            model = PeftModel.from_pretrained(base_model, model_id, is_trainable=True)
+        else:
+            peft_cfg = LoraConfig(
+                r=cfg.lora.r,
+                lora_alpha=cfg.lora.lora_alpha,
+                lora_dropout=cfg.lora.lora_dropout,
+                target_modules=cfg.lora.target_modules,
+                task_type="CAUSAL_LM",
+            )
+            model = get_peft_model(base_model, peft_cfg)
         return model, tokenizer
 
 
