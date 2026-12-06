@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+import inspect
 import os
 import time
 from pathlib import Path
@@ -77,6 +79,30 @@ def build_grpo_trl_reward_func(cfg: PostTrainConfig):
     return toolforge_verifiable_reward
 
 
+def _filter_init_kwargs(cls: type[Any], kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Filter kwargs to fields accepted by the installed transformers/TRL config version."""
+    accepted: set[str] = set()
+    if dataclasses.is_dataclass(cls):
+        accepted = {f.name for f in dataclasses.fields(cls)}
+    else:
+        sig = inspect.signature(cls.__init__)
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+            return dict(kwargs)
+        accepted = set(sig.parameters.keys()) - {"self"}
+
+    filtered = dict(kwargs)
+    # Handle transformers v5 removal of warmup_ratio -> warmup_steps
+    if "warmup_ratio" in filtered and "warmup_ratio" not in accepted:
+        ratio = filtered.pop("warmup_ratio")
+        if "warmup_steps" in accepted and "warmup_steps" not in filtered:
+            filtered["warmup_steps"] = ratio
+    # Handle max_length vs max_seq_length across TRL versions
+    if "max_length" in filtered and "max_length" not in accepted and "max_seq_length" in accepted:
+        filtered["max_seq_length"] = filtered.pop("max_length")
+
+    return {k: v for k, v in filtered.items() if k in accepted}
+
+
 def _load_model_and_tokenizer(cfg: PostTrainConfig) -> tuple[Any, Any]:
     """Load base model or continue from a saved LoRA adapter (Unsloth or transformers+PEFT)."""
     import torch
@@ -130,7 +156,7 @@ def _load_model_and_tokenizer(cfg: PostTrainConfig) -> tuple[Any, Any]:
         base_model = AutoModelForCausalLM.from_pretrained(
             base_id,
             quantization_config=bnb_cfg,
-            torch_dtype=torch_dtype,
+            dtype=torch_dtype,
             device_map="auto",
         )
         if is_adapter_dir:
@@ -236,72 +262,91 @@ def run_training(
     if cfg.method == "sft":
         from trl import SFTConfig, SFTTrainer
 
+        sft_kwargs = _filter_init_kwargs(
+            SFTConfig, {"max_length": cfg.model.max_seq_length, **common_kwargs}
+        )
         trainer = SFTTrainer(
             model=model,
             processing_class=tokenizer,
             train_dataset=train_ds,
             eval_dataset=val_ds,
-            args=SFTConfig(max_length=cfg.model.max_seq_length, **common_kwargs),
+            args=SFTConfig(**sft_kwargs),
         )
     elif cfg.method == "dpo":
         from trl import DPOConfig, DPOTrainer
 
+        dpo_kwargs = _filter_init_kwargs(
+            DPOConfig,
+            {
+                "beta": cfg.dpo.beta,
+                "loss_type": cfg.dpo.loss_type,
+                "max_length": cfg.model.max_seq_length,
+                **common_kwargs,
+            },
+        )
         trainer = DPOTrainer(
             model=model,
             ref_model=None,
             processing_class=tokenizer,
             train_dataset=train_ds,
-            args=DPOConfig(
-                beta=cfg.dpo.beta,
-                loss_type=cfg.dpo.loss_type,
-                max_length=cfg.model.max_seq_length,
-                **common_kwargs,
-            ),
+            args=DPOConfig(**dpo_kwargs),
         )
     elif cfg.method == "simpo":
         from trl import CPOConfig, CPOTrainer
 
+        cpo_kwargs = _filter_init_kwargs(
+            CPOConfig,
+            {
+                "beta": cfg.dpo.beta,
+                "loss_type": "simpo",
+                "simpo_gamma": cfg.dpo.simpo_gamma,
+                "max_length": cfg.model.max_seq_length,
+                **common_kwargs,
+            },
+        )
         trainer = CPOTrainer(
             model=model,
             processing_class=tokenizer,
             train_dataset=train_ds,
-            args=CPOConfig(
-                beta=cfg.dpo.beta,
-                loss_type="simpo",
-                simpo_gamma=cfg.dpo.simpo_gamma,
-                max_length=cfg.model.max_seq_length,
-                **common_kwargs,
-            ),
+            args=CPOConfig(**cpo_kwargs),
         )
     elif cfg.method == "orpo":
         from trl import ORPOConfig, ORPOTrainer
 
+        orpo_kwargs = _filter_init_kwargs(
+            ORPOConfig,
+            {
+                "beta": cfg.dpo.beta,
+                "max_length": cfg.model.max_seq_length,
+                **common_kwargs,
+            },
+        )
         trainer = ORPOTrainer(
             model=model,
             processing_class=tokenizer,
             train_dataset=train_ds,
-            args=ORPOConfig(
-                beta=cfg.dpo.beta,
-                max_length=cfg.model.max_seq_length,
-                **common_kwargs,
-            ),
+            args=ORPOConfig(**orpo_kwargs),
         )
     elif cfg.method == "grpo":
         from trl import GRPOConfig, GRPOTrainer
 
+        grpo_kwargs = _filter_init_kwargs(
+            GRPOConfig,
+            {
+                "num_generations": cfg.grpo.num_generations,
+                "max_prompt_length": cfg.grpo.max_prompt_length,
+                "max_completion_length": cfg.grpo.max_completion_length,
+                "beta": cfg.grpo.beta,
+                "temperature": cfg.grpo.temperature,
+                **common_kwargs,
+            },
+        )
         trainer = GRPOTrainer(
             model=model,
             processing_class=tokenizer,
             reward_funcs=[build_grpo_trl_reward_func(cfg)],
             train_dataset=train_ds,
-            args=GRPOConfig(
-                num_generations=cfg.grpo.num_generations,
-                max_prompt_length=cfg.grpo.max_prompt_length,
-                max_completion_length=cfg.grpo.max_completion_length,
-                beta=cfg.grpo.beta,
-                temperature=cfg.grpo.temperature,
-                **common_kwargs,
-            ),
+            args=GRPOConfig(**grpo_kwargs),
         )
     else:
         raise ValueError(f"Unsupported method: {cfg.method}")
