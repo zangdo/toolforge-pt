@@ -1,57 +1,68 @@
 # ToolForge-PT
 
-**End-to-End LLM Post-Training (SFT, DPO, SimPO, ORPO, GRPO), Data Hygiene, Verifiable Evaluation & GPU Profiling Platform for Tool-Calling Agents**
+**End-to-End LLM Post-Training (SFT, DPO, SimPO, GRPO), Data Decontamination, Verifiable Evaluation & vLLM GPU Profiling Platform for Tool-Calling Agents**
 
-ToolForge-PT systematically compares open-weights LLMs (`Qwen2.5-3B-Instruct`, `Llama-3.2-3B-Instruct`, plus 7B/8B reference baselines) across modern post-training methods for **reliable multi-step tool calling and abstention**:
+[![CI](https://github.com/zangdo/toolforge-pt/actions/workflows/ci.yml/badge.svg)](https://github.com/zangdo/toolforge-pt/actions/workflows/ci.yml)
 
-- **Baselines:** Zero-shot Prompting vs. Constrained/Guided JSON Decoding
-- **Supervised Fine-Tuning:** LoRA / QLoRA (`SFT`)
-- **Offline Preference Optimization:** `DPO` (reference-based) vs. `SimPO` / `ORPO` (reference-free)
-- **Online RL with Verifiable Rewards (RLVR):** `GRPO` with deterministic schema, AST, abstention, and length-regularized rewards
+ToolForge-PT systematically evaluates open-weights LLMs across modern post-training paradigms (**SFT**, **DPO**, **SimPO**, and online RLVR **GRPO**) for **structured tool calling and abstention**, pairing rigorous **data hygiene & train/test decontamination** with deterministic error taxonomy analysis and **vLLM BF16/FP8 GPU serving profiling**.
+
+> **Full Technical Report (with real A100-80GB benchmarks & trace-level error analysis):** [`docs/REPORT.md`](docs/REPORT.md)
+
+---
+
+## Real Experimental Results (NVIDIA A100-SXM4-80GB, `glaive-function-calling-v2`)
+
+Auditing `4,000` raw samples removed **`81.1%`** redundant/leaked records (`1,732` exact dupes, `1,147` MinHash near-dupes, `14` schema/label errors, `351` train/test 8-gram decontamination overlaps), yielding a strictly clean `534 train / 111 val / 111 test` benchmark.
+
+### Post-Training & Scaling Comparison (`test` Split, N = 111, vLLM)
+
+| Run ID | Model | Method | Quant | Pass@1 Acc | Schema Valid | Abstain F1 | P50 (ms) | Tok/s | Pareto |
+|---|---|---|---|---:|---:|---:|---:|---:|:---:|
+| **`qwen3b-grpo-fp8`** | **Qwen2.5-3B** | **GRPO** | **FP8** | **77.5%** | **83.8%** | **83.9%** | **171.7** | **130.2** | **YES** |
+| `qwen3b-grpo-bf16` | Qwen2.5-3B | GRPO | BF16 | 76.6% | 82.9% | 82.6% | 203.6 | 108.2 | — |
+| `qwen3b-simpo-bf16` | Qwen2.5-3B | SimPO | BF16 | 76.6% | 83.8% | 82.6% | 207.4 | 108.5 | — |
+| `qwen3b-sft-bf16` | Qwen2.5-3B | SFT | BF16 | 75.7% | 82.9% | 81.8% | 209.3 | 108.3 | — |
+| `qwen14b-base-bf16` | Qwen2.5-14B | Base | BF16 | 71.2% | 80.2% | 73.2% | 568.7 | 49.2 | — |
+| `qwen3b-dpo-bf16` | Qwen2.5-3B | DPO | BF16 | 46.8%* | 46.8% | 63.8% | 179.0 | 106.2 | — |
+| `qwen7b-base-bf16` | Qwen2.5-7B | Base | BF16 | 46.8%* | 46.8% | 63.8% | 290.1 | 93.2 | — |
+| `qwen3b-base-bf16` | Qwen2.5-3B | Base | BF16 | 45.0% | 48.6% | 54.4% | 196.0 | 154.5 | — |
+
+\* *Trace-level root-cause analysis in [`docs/REPORT.md`](docs/REPORT.md) shows `DPO` suffered short-sequence abstention mode collapse (avoided by length-normalized `SimPO` and online `GRPO`), while zero-shot `Qwen2.5-7B` omitted closing `</tool_call>` tags on all 59 tool calls.*
+
+### Key Takeaways
+- **3B Post-Trained Beats 14B Zero-Shot:** `qwen3b-grpo-fp8` achieves **`+32.5 pp`** over `3B Base` and **`+6.3 pp`** over `Qwen2.5-14B-Instruct` (`77.5%` vs. `71.2%`) at **`3.31×` lower P50 latency** (`171.7 ms` vs. `568.7 ms`) and **`2.64×` higher throughput**.
+- **High-Concurrency Serving (`C=16`, vLLM BF16):** `3B` reaches **`1,230.9 tok/s`** (`436.1 ms` P95, `852×` KV-cache concurrency) vs. `7B`'s **`793.4 tok/s`** (`639.7 ms` P95, `465.5×` KV-cache concurrency).
+- **Zero-Loss FP8 Speedup:** Serving GRPO in FP8 cut P50 latency by **15.7%** (`203.6 → 171.7 ms`) and raised throughput by **20.3%** with zero accuracy regressions (`1 improved / 0 regressed`).
+
+---
 
 ## System Architecture
 
 ```text
 toolforge-pt/
-├── configs/                # Reproducible YAML configs (data, SFT, DPO, SimPO, GRPO, Llama, eval)
+├── configs/                # Reproducible YAML configs (data, SFT, DPO, SimPO, GRPO, Llama, 7B, eval)
+├── docs/REPORT.md          # Full technical report with A100-80GB results & trace error analysis
 ├── src/toolforge/
-│   ├── data/               # HF adapters (xLAM/Glaive), MinHash dedup, license/schema audit, decontamination
-│   ├── verifier/           # Deterministic JSON schema + AST matcher + error taxonomy + GRPO rewards
-│   ├── training/           # Unsloth/TRL trainers (SFT, DPO, SimPO, ORPO, GRPO) + W&B telemetry + resume
-│   ├── evaluation/         # Reproducible Pass@k benchmark + vLLM GPU profiler (BF16/FP8/AWQ) + Pareto
+│   ├── data/               # HF adapters (Glaive/xLAM), MinHash dedup, schema/license audit, decontamination
+│   ├── verifier/           # Deterministic JSON schema + AST matcher + 9-class error taxonomy + GRPO rewards
+│   ├── training/           # Auto-GPU (T4/L4/A100-40/80) TRL/Unsloth trainers + W&B telemetry + resume
+│   ├── evaluation/         # Pass@k benchmark harness + native batched vLLM profiler + Pareto frontier
 │   ├── backend/            # FastAPI + SQLite run/trace store + interactive Run-Comparison Web Dashboard
 │   └── cli.py              # Unified CLI (`toolforge audit|build-prefs|train|eval|profile|serve`)
-├── notebooks/              # Thin Colab Pro+ (NVIDIA L4 / A100) launcher notebook
+├── notebooks/              # Thin Colab Pro+ (T4 / L4 / A100) launcher notebook
 ├── Dockerfile              # Containerized dashboard & API server
-└── tests/                  # Full unit & integration test suite (pytest + GitHub Actions CI)
+└── tests/                  # 24 unit & integration tests (pytest + GitHub Actions CI)
 ```
 
-## Quickstart (Local CPU Demo)
+## Quickstart (Local CPU)
 
 ```bash
 uv sync --extra dev --extra serve
 uv run pytest
 
-# 1. Run data hygiene, MinHash dedup, schema/license audit & decontamination
 uv run toolforge audit --demo
-
-# 2. Generate verifier-checked hard-negative preference pairs (DPO/SimPO/ORPO)
 uv run toolforge build-prefs
-
-# 3. Dry-run post-training configs (SFT / DPO / SimPO / GRPO)
 uv run toolforge train --config configs/train/qwen3b_grpo.yaml --dry-run
-
-# 4. Run reproducible benchmark matrix & Pareto comparison
 uv run toolforge eval --test-jsonl data/processed/train.jsonl --demo-matrix
-uv run toolforge profile --test-jsonl data/processed/train.jsonl --concurrency 1,4
-
-# 5. Launch the FastAPI Run-Comparison & Pareto Web Dashboard
 uv run toolforge serve --port 8080
 ```
-
-## Colab Pro+ GPU Workflow (NVIDIA L4 24GB / A100)
-
-Open [`notebooks/colab_runner.ipynb`](notebooks/colab_runner.ipynb) in Google Colab Pro+:
-1. Add `WANDB_API_KEY` (and optionally `HF_TOKEN` for gated Llama models) in **Colab Secrets**.
-2. Mount Google Drive for persistent checkpoints and auto-resume on disconnect.
-3. Run `toolforge audit --from-hf`, `toolforge build-prefs`, `toolforge train`, and `toolforge eval --backend vllm --quantization fp8`.
